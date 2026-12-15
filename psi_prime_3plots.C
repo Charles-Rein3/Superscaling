@@ -1,7 +1,9 @@
-// psi_prime_3plots.C : fills truth-level psi' (see psi_prime.h) for 7 generator samples
-// and draws 3 overlays with identical axes.
-// Run (from the folder containing this file and psi_prime.h):
-//   root -l -b -q 'psi_prime_3plots.C+' 2>&1 | tee psi3.log
+cat > psi_prime_3plots_ecal.C << 'EOF'
+// psi_prime_3plots_ecal.C : psi' evaluated at the calorimetric energy Ecal = Emu + Tp + BE
+// (instead of the true Enu), 7 generator samples, 3 overlays with identical axes.
+// Underflow/overflow are folded into the first/last bin.
+// Run (folder must contain psi_prime.h):
+//   root -l -b -q 'psi_prime_3plots_ecal.C+' 2>&1 | tee psi_ecal.log
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +17,7 @@
 #include "TH1D.h"
 #include "TCanvas.h"
 #include "TLegend.h"
+#include "TPaveText.h"
 #include "TStyle.h"
 #include "psi_prime.h"
 
@@ -24,6 +27,12 @@ using namespace psiprime;
 const double MU_MIN = 0.10, MU_MAX = 1.20;   // muon momentum [GeV/c]
 const double P_MIN  = 0.30, P_MAX  = 1.00;   // the one proton [GeV/c]
 const double PIC_MAX = 0.070;                // charged pions allowed only below this [GeV/c]
+
+// ------------- reconstruction and binning (EDIT HERE) -------------
+const double BE    = 0.040;                  // binding energy in Ecal = Emu + Tp + BE [GeV]
+const int    NBINS = 120;                    // bin width = (XHI-XLO)/NBINS = 0.025
+const double XLO = -1.5, XHI = 2.5;          // x-axis range; outside values go to the end bins
+const bool   scaleAxisToEndBins = true;      // true: y-axis tall enough for the end bins; false: end bins may be clipped
 
 struct Sample { std::string file; std::string label; int color; };
 
@@ -43,35 +52,37 @@ TH1D* FillPsi(const Sample& s, int idx, const Target& T, bool requireQE, Long64_
 
   const char* wexpr = (t->GetBranch("Weight") && t->GetBranch("fScaleFactor")) ? "fScaleFactor*Weight" : "1";
   const char* mexpr = t->GetBranch("Mode") ? "Mode" : "0";
-  TTreeFormula fEnu("fEnu", "Enu_true", t), fLep("fLep", "PDGLep", t), fN("fN", "nfsp", t),
+  TTreeFormula fLep("fLep", "PDGLep", t), fN("fN", "nfsp", t),
                fPdg("fPdg", "pdg", t), fPx("fPx", "px", t), fPy("fPy", "py", t), fPz("fPz", "pz", t),
                fMode("fMode", mexpr, t), fW("fW", wexpr, t);
-  TTreeFormula* all[] = {&fEnu, &fLep, &fN, &fPdg, &fPx, &fPy, &fPz, &fMode, &fW};
+  TTreeFormula* all[] = {&fLep, &fN, &fPdg, &fPx, &fPy, &fPz, &fMode, &fW};
   for (auto* x : all) if (x->GetNdim() == 0) { printf("bad branch/expression: %s (file %s)\n", x->GetTitle(), s.file.c_str()); return 0; }
 
   Long64_t Ntot = t->GetEntries(), N = Ntot;
   if (maxEvents > 0 && maxEvents < N) N = maxEvents;
 
-  TH1D* h = new TH1D(Form("h_psi_%d", idx), "", 100, -1.0, 1.5);
+  TH1D* h = new TH1D(Form("h_psi_ecal_%d", idx), "", NBINS, XLO, XHI);
   h->SetDirectory(0);
-  Long64_t nSig = 0, nFill = 0; double sumEnu = 0, sumPmu = 0;
+  const double bw = (XHI - XLO) / NBINS;
+  Long64_t nSig = 0, nFill = 0, nUndef = 0, nUnder = 0, nOver = 0;
+  double sumEcal = 0, sumPmu = 0;
 
   for (Long64_t i = 0; i < N; i++) {
     t->GetEntry(i);
-    fEnu.GetNdata(); fLep.GetNdata(); fN.GetNdata(); fMode.GetNdata(); fW.GetNdata();
+    fLep.GetNdata(); fN.GetNdata(); fMode.GetNdata(); fW.GetNdata();
     int n = fPdg.GetNdata(); fPx.GetNdata(); fPy.GetNdata(); fPz.GetNdata();
     int nfsp = (int)fN.EvalInstance(0);
     if (nfsp < n) n = nfsp;
     int lep = (int)fLep.EvalInstance(0);
 
     int nMuons = 0, nProt = 0, nPiCh = 0, nPi0 = 0;
-    double mpx = 0, mpy = 0, mpz = 0;
+    double mpx = 0, mpy = 0, mpz = 0, pProt = 0;
     for (int k = 0; k < n; k++) {
       int pdg = (int)fPdg.EvalInstance(k);
       double px = fPx.EvalInstance(k), py = fPy.EvalInstance(k), pz = fPz.EvalInstance(k);
       double p = sqrt(px*px + py*py + pz*pz);
       if (pdg == lep)                              { nMuons++; mpx = px; mpy = py; mpz = pz; }
-      else if (pdg == 2212 && p > P_MIN && p < P_MAX) nProt++;
+      else if (pdg == 2212 && p > P_MIN && p < P_MAX) { nProt++; pProt = p; }
       else if (abs(pdg) == 211 && p > PIC_MAX)     nPiCh++;
       else if (pdg == 111)                         nPi0++;
     }
@@ -82,21 +93,27 @@ TH1D* FillPsi(const Sample& s, int idx, const Target& T, bool requireQE, Long64_
     if (!sig) continue;
     nSig++;
 
-    double Enu = fEnu.EvalInstance(0);
-    double Emu = sqrt(pmu*pmu + Mmu*Mmu);
-    double psi = PsiPrime(Enu, Emu, sqrt(mpx*mpx + mpy*mpy), mpz, T.S, T.kF);
-    if (!std::isfinite(psi)) continue;
-    h->Fill(psi, fW.EvalInstance(0));
-    nFill++; sumEnu += Enu; sumPmu += pmu;
+    double Emu  = sqrt(pmu*pmu + Mmu*Mmu);
+    double Tp   = sqrt(pProt*pProt + Mp*Mp) - Mp;        // proton kinetic energy
+    double Ecal = Emu + Tp + BE;                         // calorimetric energy
+    double psi  = PsiPrime(Ecal, Emu, sqrt(mpx*mpx + mpy*mpy), mpz, T.S, T.kF);
+    if (!std::isfinite(psi)) { nUndef++; continue; }
+
+    double x = psi;                                      // fold under/overflow into the end bins
+    if (x < XLO)       { x = XLO + 0.5*bw; nUnder++; }
+    else if (x >= XHI) { x = XHI - 0.5*bw; nOver++;  }
+    h->Fill(x, fW.EvalInstance(0));
+    nFill++; sumEcal += Ecal; sumPmu += pmu;
   }
 
   printf("%-16s entries=%lld", s.label.c_str(), Ntot);
   if (expected > 0 && Ntot != expected) printf(" (** expected %lld **)", expected);
-  printf("  used=%lld  signal=%lld (%.2f%%)  filled=%lld  <Enu>=%.3f  <pmu>=%.3f GeV\n",
-         N, nSig, 100.0 * nSig / N, nFill, nFill ? sumEnu/nFill : 0, nFill ? sumPmu/nFill : 0);
+  printf("  used=%lld  signal=%lld (%.2f%%)  plotted=%lld (under=%lld over=%lld)  undefined=%lld  <Ecal>=%.3f  <pmu>=%.3f GeV\n",
+         N, nSig, 100.0 * nSig / N, nFill, nUnder, nOver, nUndef, nFill ? sumEcal/nFill : 0, nFill ? sumPmu/nFill : 0);
+  if (nUndef > 0) printf("   ** %lld signal events have undefined psi' (tau' <= 0) and cannot be drawn **\n", nUndef);
 
   double I = h->Integral("width");
-  if (I > 0) h->Scale(1.0 / I);          // unit-area PDF
+  if (I > 0) h->Scale(1.0 / I);          // unit-area PDF, end bins included
   f->Close();
   return h;
 }
@@ -120,6 +137,10 @@ void DrawSet(const char* pdf, const std::vector<TH1D*>& H, const std::vector<Sam
   leg.SetFillColor(kWhite); leg.SetFillStyle(1001); leg.SetBorderSize(1);
   leg.SetTextSize(0.038); leg.SetMargin(0.22);
 
+  TPaveText note(0.13, 0.885, 0.45, 0.93, "NDC");
+  note.SetFillColor(kWhite); note.SetBorderSize(0); note.SetTextSize(0.028); note.SetTextAlign(12);
+  note.AddText("first/last bin include under-/overflow");
+
   for (size_t p = 0; p < which.size(); p++) {
     TH1D* h = H[which[p]];
     if (!h) { printf("  (%s skipped: histogram missing)\n", S[which[p]].label.c_str()); continue; }
@@ -133,7 +154,7 @@ void DrawSet(const char* pdf, const std::vector<TH1D*>& H, const std::vector<Sam
     if (!h) continue;
     if (first) {
       h->SetMinimum(0); h->SetMaximum(ymaxAxis);
-      h->GetXaxis()->SetTitle("#psi'_{true}");
+      h->GetXaxis()->SetTitle("#psi'_{cal}");
       h->GetYaxis()->SetTitle("PDF");
       h->GetXaxis()->SetTitleSize(0.05); h->GetYaxis()->SetTitleSize(0.05);
       h->GetXaxis()->SetLabelSize(0.045); h->GetYaxis()->SetLabelSize(0.045);
@@ -141,14 +162,15 @@ void DrawSet(const char* pdf, const std::vector<TH1D*>& H, const std::vector<Sam
       h->Draw("HIST"); first = false;
     } else h->Draw("HIST SAME");
   }
+  note.Draw();
   leg.Draw();
   c.SaveAs(pdf);
   printf("wrote %s\n", pdf);
 }
 
-void psi_prime_3plots() {
+void psi_prime_3plots_ecal() {
   const Target T = ARGON;               // use CARBON to mimic the paper's target
-  const bool requireQE = false;         // true: also require Mode==1 (CC1p1h, as in the paper)
+  const bool requireQE = false;         // true: also require Mode==1
   const Long64_t maxEvents = 0;         // 0 = all; e.g. 100000 for a quick test
   const Long64_t expected = 1000000;    // only flags samples with a different count
 
@@ -169,28 +191,32 @@ void psi_prime_3plots() {
 
   CheckPsi(T);
   gStyle->SetOptStat(0);
+  printf("Ecal = Emu + Tp + BE with BE = %.3f GeV; x range [%.1f, %.1f], %d bins (width %.3f)\n",
+         BE, XLO, XHI, NBINS, (XHI - XLO) / NBINS);
 
   std::vector<TH1D*> H;
   for (size_t i = 0; i < S.size(); i++) H.push_back(FillPsi(S[i], (int)i, T, requireQE, maxEvents, expected));
 
-  // one common y-axis maximum for all three plots (tallest curve of all samples + headroom for the legend)
+  // one common y-axis maximum for all three plots
   double ymaxG = 0;
-  for (auto* h : H) if (h && h->GetMaximum() > ymaxG) ymaxG = h->GetMaximum();
+  int b0 = scaleAxisToEndBins ? 1 : 2, b1 = scaleAxisToEndBins ? NBINS : NBINS - 1;
+  for (auto* h : H) if (h) for (int b = b0; b <= b1; b++) if (h->GetBinContent(b) > ymaxG) ymaxG = h->GetBinContent(b);
   const double yAxisMax = 1.6 * ymaxG;
-  printf("common y-axis: 0 to %.3f   common x-axis: -1 to 1.5\n", yAxisMax);
+  printf("common y-axis: 0 to %.3f   common x-axis: %.1f to %.1f\n", yAxisMax, XLO, XHI);
 
   // plot 1: GENIE SF, NuWro, NEUT, GiBUU (SF thin and drawn last, on top)
-  DrawSet("psi_overlay_1_generators.pdf", H, S, {0, 3, 4, 5},
+  DrawSet("psi_ecal_overlay_1_generators.pdf", H, S, {0, 3, 4, 5},
           {{S[0].color, 2, 1}, {S[3].color, 3, 1}, {S[4].color, 3, 1}, {S[5].color, 3, 1}},
           {1, 2, 3, 0}, yAxisMax);
 
   // plot 2: SF, LFG, RFG -- SF thin black on top, LFG red dashed, RFG blue thick underneath
-  DrawSet("psi_overlay_2_genie_models.pdf", H, S, {0, 1, 2},
+  DrawSet("psi_ecal_overlay_2_genie_models.pdf", H, S, {0, 1, 2},
           {{kBlack, 2, 1}, {kRed + 1, 5, 2}, {kBlue + 1, 8, 1}},
           {2, 1, 0}, yAxisMax);
 
   // plot 3: SF, LFG, RFG, SF no FSI
-  DrawSet("psi_overlay_3_genie_fsi.pdf", H, S, {0, 1, 2, 6},
+  DrawSet("psi_ecal_overlay_3_genie_fsi.pdf", H, S, {0, 1, 2, 6},
           {{kBlack, 2, 1}, {kRed + 1, 5, 2}, {kBlue + 1, 8, 1}, {kGreen + 2, 4, 4}},
           {2, 1, 3, 0}, yAxisMax);
 }
+EOF
