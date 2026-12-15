@@ -28,7 +28,7 @@ const double MU_MIN = 0.10, MU_MAX = 1.20;   // muon momentum [GeV/c]
 const double P_MIN  = 0.30, P_MAX  = 1.00;   // the one proton [GeV/c]
 const double PIC_MAX = 0.070;                // charged pions allowed only below this [GeV/c]
 
-// ------------- reconstruction and binning (EDIT HERE) -------------
+// ------------- reconstruction and binning -------------
 const double BE    = 0.040;                  // binding energy in Ecal = Emu + Tp + BE [GeV]
 const int    NBINS = 120;                    // bin width = (XHI-XLO)/NBINS = 0.025
 const double XLO = -1.5, XHI = 2.5;          // x-axis range; outside values go to the end bins
