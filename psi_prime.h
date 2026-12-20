@@ -1,113 +1,91 @@
+// psi_prime.h
+// ============================================================================
+// DEFINITION OF THE SUPERSCALING VARIABLE psi'
+// ----------------------------------------------------------------------------
+// Implements Eqs. (8), (14)-(18) of arXiv:2609.15431 (Amziane et al.,
+// "Probing Neutrino-Energy Reconstruction with New Superscaling-Based Observables")
+// plus the calorimetric energy Ecal = Emu + Tp + BE used to evaluate psi'.
+// All energies and momenta in GeV; the beam is along +z.
+// ============================================================================
+#ifndef PSI_PRIME_H
+#define PSI_PRIME_H
+
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <string>
-#include <vector>
-#include "TFile.h"
-#include "TTree.h"
-#include "TKey.h"
-#include "TTreeFormula.h"
-#include "TH1D.h"
-#include "TCanvas.h"
-#include "TLegend.h"
-#include "TPaveText.h"
-#include "TStyle.h"
-#include "psi_prime.h"
+#include "TF1.h"
 
-using namespace psiprime;
+namespace psiprime {
 
-// ------------- signal definition: CC1p0pi (arXiv:2106.15809); keep identical to analyzer.cxx -------------
-const double MU_MIN = 0.10, MU_MAX = 1.20;   // muon momentum [GeV/c]
-const double P_MIN  = 0.30, P_MAX  = 1.00;   // the one proton [GeV/c]
-const double PIC_MAX = 0.070;                // charged pions allowed only below this [GeV/c]
+// ---- masses [GeV] ----
+const double Mn  = 0.939565;   // neutron
+const double Mp  = 0.938272;   // proton
+const double Mmu = 0.105658;   // muon
 
-// ------------- reconstruction and binning -------------
-const double BE    = 0.040;                  // binding energy in Ecal = Emu + Tp + BE [GeV]
-const int    NBINS = 120;                    // bin width = (XHI-XLO)/NBINS = 0.025
-const double XLO = -1.5, XHI = 2.5;          // x-axis range; outside values go to the end bins
-const bool   scaleAxisToEndBins = true;      // true: y-axis tall enough for the end bins; false: end bins may be clipped
+// ---- target-dependent inputs ----
+// S  = S_LQE-bar : fixed offset of the muon-only quasielastic reconstruction, Eq. (6)
+// kF : Fermi momentum
+struct Target { double S; double kF; };
+const Target CARBON = {0.026, 0.228};   // paper Sec. III / Fig. 7
+const Target ARGON  = {0.018, 0.241};   // paper Sec. V
 
-struct Sample { std::string file; std::string label; int color; };
+// Eq. (15): Delta M = (Mn^2 - Mp^2) / (4 Mn^2)   (~6.9e-4 for n -> p)
+inline double DeltaM() { return (Mn*Mn - Mp*Mp) / (4*Mn*Mn); }
 
-TTree* FindTree(TFile* f) {
-  TTree* t = (TTree*)f->Get("FlatTree_VARS");
-  if (t) return t;
-  TIter it(f->GetListOfKeys());
-  while (TKey* k = (TKey*)it()) if (!strcmp(k->GetClassName(), "TTree")) return (TTree*)k->ReadObj();
-  return 0;
+// Eq. (17): chi_F = 1 / sqrt( sqrt(1 + eta_F^2) - 1 ),  eta_F = kF / Mn
+inline double ChiF(double kF) {
+  double eta = kF / Mn;
+  return 1.0 / std::sqrt(std::sqrt(1 + eta*eta) - 1);
 }
 
-TH1D* FillPsi(const Sample& s, int idx, const Target& T, bool requireQE, Long64_t maxEvents, Long64_t expected) {
-  TFile* f = TFile::Open(s.file.c_str());
-  if (!f || f->IsZombie()) { printf("cannot open %s\n", s.file.c_str()); return 0; }
-  TTree* t = FindTree(f);
-  if (!t) { printf("no TTree in %s\n", s.file.c_str()); return 0; }
-
-  const char* wexpr = (t->GetBranch("Weight") && t->GetBranch("fScaleFactor")) ? "fScaleFactor*Weight" : "1";
-  const char* mexpr = t->GetBranch("Mode") ? "Mode" : "0";
-  TTreeFormula fLep("fLep", "PDGLep", t), fN("fN", "nfsp", t),
-               fPdg("fPdg", "pdg", t), fPx("fPx", "px", t), fPy("fPy", "py", t), fPz("fPz", "pz", t),
-               fMode("fMode", mexpr, t), fW("fW", wexpr, t);
-  TTreeFormula* all[] = {&fLep, &fN, &fPdg, &fPx, &fPy, &fPz, &fMode, &fW};
-  for (auto* x : all) if (x->GetNdim() == 0) { printf("bad branch/expression: %s (file %s)\n", x->GetTitle(), s.file.c_str()); return 0; }
-
-  Long64_t Ntot = t->GetEntries(), N = Ntot;
-  if (maxEvents > 0 && maxEvents < N) N = maxEvents;
-
-  TH1D* h = new TH1D(Form("h_psi_ecal_%d", idx), "", NBINS, XLO, XHI);
-  h->SetDirectory(0);
-  const double bw = (XHI - XLO) / NBINS;
-  Long64_t nSig = 0, nFill = 0, nUndef = 0, nUnder = 0, nOver = 0;
-  double sumEcal = 0, sumPmu = 0;
-
-  for (Long64_t i = 0; i < N; i++) {
-    t->GetEntry(i);
-    fLep.GetNdata(); fN.GetNdata(); fMode.GetNdata(); fW.GetNdata();
-    int n = fPdg.GetNdata(); fPx.GetNdata(); fPy.GetNdata(); fPz.GetNdata();
-    int nfsp = (int)fN.EvalInstance(0);
-    if (nfsp < n) n = nfsp;
-    int lep = (int)fLep.EvalInstance(0);
-
-    int nMuons = 0, nProt = 0, nPiCh = 0, nPi0 = 0;
-    double mpx = 0, mpy = 0, mpz = 0, pProt = 0;
-    for (int k = 0; k < n; k++) {
-      int pdg = (int)fPdg.EvalInstance(k);
-      double px = fPx.EvalInstance(k), py = fPy.EvalInstance(k), pz = fPz.EvalInstance(k);
-      double p = sqrt(px*px + py*py + pz*pz);
-      if (pdg == lep)                              { nMuons++; mpx = px; mpy = py; mpz = pz; }
-      else if (pdg == 2212 && p > P_MIN && p < P_MAX) { nProt++; pProt = p; }
-      else if (abs(pdg) == 211 && p > PIC_MAX)     nPiCh++;
-      else if (pdg == 111)                         nPi0++;
-    }
-    double pmu = sqrt(mpx*mpx + mpy*mpy + mpz*mpz);
-    bool sig = abs(lep) == 13 && nMuons == 1 && pmu > MU_MIN && pmu < MU_MAX
-               && nProt == 1 && nPiCh == 0 && nPi0 == 0
-               && (!requireQE || (int)fMode.EvalInstance(0) == 1);
-    if (!sig) continue;
-    nSig++;
-
-    double Emu  = sqrt(pmu*pmu + Mmu*Mmu);
-    double Tp   = sqrt(pProt*pProt + Mp*Mp) - Mp;        // proton kinetic energy
-    double Ecal = Emu + Tp + BE;                         // calorimetric energy
-    double psi  = PsiPrime(Ecal, Emu, sqrt(mpx*mpx + mpy*mpy), mpz, T.S, T.kF);
-    if (!std::isfinite(psi)) { nUndef++; continue; }
-
-    double x = psi;                                      // fold under/overflow into the end bins
-    if (x < XLO)       { x = XLO + 0.5*bw; nUnder++; }
-    else if (x >= XHI) { x = XHI - 0.5*bw; nOver++;  }
-    h->Fill(x, fW.EvalInstance(0));
-    nFill++; sumEcal += Ecal; sumPmu += pmu;
-  }
-
-  printf("%-16s entries=%lld", s.label.c_str(), Ntot);
-  if (expected > 0 && Ntot != expected) printf(" (** expected %lld **)", expected);
-  printf("  used=%lld  signal=%lld (%.2f%%)  plotted=%lld (under=%lld over=%lld)  undefined=%lld  <Ecal>=%.3f  <pmu>=%.3f GeV\n",
-         N, nSig, 100.0 * nSig / N, nFill, nUnder, nOver, nUndef, nFill ? sumEcal/nFill : 0, nFill ? sumPmu/nFill : 0);
-  if (nUndef > 0) printf("   ** %lld signal events have undefined psi' (tau' <= 0) and cannot be drawn **\n", nUndef);
-
-  double I = h->Integral("width");
-  if (I > 0) h->Scale(1.0 / I);          // unit-area PDF, end bins included
-  f->Close();
-  return h;
+// Eqs. (14)-(16), (18): psi'(E, muon kinematics)
+//   E      : neutrino energy used in omega and |q|  (true Enu, or Ecal for the reconstructed psi')
+//   Emu    : muon total energy
+//   pT, pz : muon transverse / longitudinal momentum (z = beam)
+//   S, kF  : target parameters (see Target)
+// Returns NaN where the formula is undefined (tau' <= 0 or a negative radicand).
+inline double PsiPrime(double E, double Emu, double pT, double pz, double S, double kF) {
+  const double dM = DeltaM();
+  double w   = E - Emu;                                        // Eq. (18)
+  double q   = std::sqrt(pT*pT + (E - pz)*(E - pz));           // Eq. (18)
+  double kap = q / (2*Mn);                                     // Eq. (16)
+  double lam = (w - S) / (2*Mn);                               // Eq. (16)
+  double tau = kap*kap - lam*lam;                              // Eq. (16)
+  if (tau <= 0) return NAN;
+  double rho = 1 - dM / tau;                                   // Eq. (16)
+  double arg = (1 + lam*rho)*tau + kap*std::sqrt(tau*(1 + tau*rho*rho));
+  if (arg <= 0) return NAN;
+  return ChiF(kF) * (lam - tau + dM) / std::sqrt(arg);         // Eq. (14)
 }
+
+// Eq. (8): muon-only quasielastic (target-at-rest) neutrino energy.
+// psi' vanishes at E = ELQE (Eq. 19).
+inline double ELQE(double Emu, double pz, double S) {
+  double Mt = Mn - S;
+  return (Mmu*Mmu - 2*Emu*Mt + Mt*Mt - Mp*Mp) / (2*(Emu - Mt - pz));
+}
+
+// ---- calorimetric reconstruction: Ecal = Emu + Tp + BE ----
+inline double ProtonKinetic(double pProton) { return std::sqrt(pProton*pProton + Mp*Mp) - Mp; }
+inline double Ecal(double Emu, double Tp, double BE) { return Emu + Tp + BE; }
+
+// psi' evaluated at Ecal (reconstructed psi').  BE : binding energy in Ecal.
+inline double PsiPrimeCal(double Emu, double pT, double pz, double pProton, double BE, const Target& T) {
+  return PsiPrime(Ecal(Emu, ProtonKinetic(pProton), BE), Emu, pT, pz, T.S, T.kF);
+}
+
+// ---- TF1 interface: x[0] = E, par = {Emu, pT, pz, S, kF} ----
+inline double PsiTF1(double* x, double* p) { return PsiPrime(x[0], p[0], p[1], p[2], p[3], p[4]); }
+
+// Quick self-test: psi' must vanish at ELQE and change sign across it.
+inline void CheckPsi(const Target& T) {
+  double pmu = 0.5, cth = 0.8;
+  double Emu = std::sqrt(pmu*pmu + Mmu*Mmu), pz = pmu*cth, pT = pmu*std::sqrt(1 - cth*cth);
+  TF1 f("fPsi", PsiTF1, 0.2, 1.5, 5);
+  f.SetParameters(Emu, pT, pz, T.S, T.kF);
+  double el = ELQE(Emu, pz, T.S);
+  std::printf("psi' check: E_LQE=%.4f GeV  psi'(E_LQE)=%.2e  psi'(-0.1)=%.3f  psi'(+0.1)=%.3f\n",
+              el, f.Eval(el), f.Eval(el - 0.1), f.Eval(el + 0.1));
+}
+
+} // namespace psiprime
+#endif
